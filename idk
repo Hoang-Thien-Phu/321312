@@ -1,0 +1,256 @@
+using UnityEngine;
+using UnityEngine.UI;
+using TMPro;
+
+[DisallowMultipleComponent]
+[RequireComponent(typeof(AudioSource))]
+public class POINarrationController : MonoBehaviour
+{
+    [Header("Audio narration")]
+    [Range(0f, 1f)]
+    public float volume = 1f;
+
+    [Header("Replay button")]
+    public string replayButtonLabel = "↻  NGHE LẠI THUYẾT MINH";
+    public Vector2 replayButtonSize = new Vector2(400f, 70f);
+    [Range(0.01f, 0.2f)]
+    public float replayButtonAnchorY = 0.075f;
+
+    [Header("Button appearance")]
+    public Color replayButtonColor = new Color32(13, 48, 31, 255);
+    public Color replayButtonHighlightColor = new Color32(13, 48, 31, 255);
+
+    private AudioSource audioSource;
+    private AudioClip currentClip;
+    private Button replayButton;
+    private TMP_Text replayText;
+    private GameObject panelReference;
+
+    private void Awake()
+    {
+        EnsureAudioSource();
+    }
+
+    private void EnsureAudioSource()
+    {
+        if (audioSource == null)
+            audioSource = GetComponent<AudioSource>();
+
+        if (audioSource == null)
+            audioSource = gameObject.AddComponent<AudioSource>();
+
+        audioSource.playOnAwake = false;
+        audioSource.loop = false;
+        audioSource.spatialBlend = 0f;
+        audioSource.volume = volume;
+        audioSource.ignoreListenerPause = true;
+    }
+
+    /// <summary>
+    /// Tạo hoặc khôi phục nút replay bên trong InfoPanel.
+    /// Có thể gọi nhiều lần; không tạo nhiều nút trùng nhau.
+    /// </summary>
+    public void Initialize(GameObject infoPanel, TMP_FontAsset font = null)
+    {
+        if (infoPanel == null)
+        {
+            Debug.LogError("POINarrationController: Chưa gán InfoPanel.", this);
+            return;
+        }
+
+        EnsureAudioSource();
+
+        if (panelReference != infoPanel)
+        {
+            panelReference = infoPanel;
+            replayButton = null;
+            replayText = null;
+        }
+
+        if (replayButton == null)
+        {
+            Transform existing = infoPanel.transform.Find("NarrationReplayButton");
+            if (existing != null)
+            {
+                replayButton = existing.GetComponent<Button>();
+                replayText = existing.GetComponentInChildren<TMP_Text>(true);
+            }
+        }
+
+        if (replayButton == null)
+            CreateReplayButton(infoPanel, font);
+        else
+        {
+            replayButton.onClick.RemoveListener(Replay);
+            replayButton.onClick.AddListener(Replay);
+            if (replayText == null)
+                replayText = replayButton.GetComponentInChildren<TMP_Text>(true);
+        }
+
+        UpdateReplayButtonLabel();
+        ApplyReplayButtonAppearance();
+        replayButton.gameObject.SetActive(currentClip != null);
+        replayButton.transform.SetAsLastSibling();
+    }
+
+    private void ApplyReplayButtonAppearance()
+    {
+        if (replayButton == null)
+            return;
+
+        Image background = replayButton.GetComponent<Image>();
+        if (background == null)
+            background = replayButton.gameObject.AddComponent<Image>();
+
+        background.color = replayButtonColor;
+        background.raycastTarget = true;
+        replayButton.targetGraphic = background;
+        replayButton.transition = Selectable.Transition.ColorTint;
+
+        ColorBlock colors = replayButton.colors;
+        colors.normalColor = replayButtonColor;
+        colors.highlightedColor = replayButtonHighlightColor;
+        colors.pressedColor = new Color32(12, 16, 65, 255);
+        colors.selectedColor = replayButtonHighlightColor;
+        colors.fadeDuration = 0.12f;
+        replayButton.colors = colors;
+    }
+
+    private void CreateReplayButton(GameObject infoPanel, TMP_FontAsset font)
+    {
+        GameObject buttonObject = new GameObject(
+            "NarrationReplayButton",
+            typeof(RectTransform),
+            typeof(CanvasRenderer),
+            typeof(Image),
+            typeof(Button),
+            typeof(Shadow)
+        );
+
+        buttonObject.transform.SetParent(infoPanel.transform, false);
+        buttonObject.transform.SetAsLastSibling();
+
+        RectTransform rect = buttonObject.GetComponent<RectTransform>();
+        rect.anchorMin = new Vector2(0.5f, replayButtonAnchorY);
+        rect.anchorMax = new Vector2(0.5f, replayButtonAnchorY);
+        rect.pivot = new Vector2(0.5f, 0.5f);
+        rect.anchoredPosition = Vector2.zero;
+        rect.sizeDelta = replayButtonSize;
+
+        Image background = buttonObject.GetComponent<Image>();
+        background.color = replayButtonColor;
+        background.raycastTarget = true;
+
+        replayButton = buttonObject.GetComponent<Button>();
+        replayButton.targetGraphic = background;
+        replayButton.transition = Selectable.Transition.ColorTint;
+
+        ColorBlock colors = replayButton.colors;
+        colors.normalColor = replayButtonColor;
+        colors.highlightedColor = replayButtonHighlightColor;
+        colors.pressedColor = new Color32(12, 16, 65, 255);
+        colors.selectedColor = replayButtonHighlightColor;
+        colors.fadeDuration = 0.12f;
+        replayButton.colors = colors;
+        replayButton.onClick.AddListener(Replay);
+
+        Shadow shadow = buttonObject.GetComponent<Shadow>();
+        shadow.effectColor = new Color(0f, 0f, 0f, 0.35f);
+        shadow.effectDistance = new Vector2(0f, -4f);
+
+        GameObject textObject = new GameObject(
+            "ReplayButtonText",
+            typeof(RectTransform),
+            typeof(CanvasRenderer),
+            typeof(TextMeshProUGUI)
+        );
+        textObject.transform.SetParent(buttonObject.transform, false);
+
+        replayText = textObject.GetComponent<TextMeshProUGUI>();
+        replayText.text = replayButtonLabel;
+        replayText.font = font != null ? font : TMP_Settings.defaultFontAsset;
+        replayText.fontSize = 18f;
+        replayText.fontStyle = FontStyles.Bold;
+        replayText.color = new Color32(255, 249, 0, 255);
+        replayText.alignment = TextAlignmentOptions.Center;
+        replayText.enableAutoSizing = true;
+        replayText.fontSizeMin = 12f;
+        replayText.fontSizeMax = 19f;
+        replayText.raycastTarget = false;
+
+        RectTransform textRect = replayText.rectTransform;
+        textRect.anchorMin = Vector2.zero;
+        textRect.anchorMax = Vector2.one;
+        textRect.offsetMin = new Vector2(8f, 2f);
+        textRect.offsetMax = new Vector2(-8f, -2f);
+
+        buttonObject.SetActive(false);
+    }
+
+    public void Play(MapPOIMarker marker)
+    {
+        StopAudioOnly();
+        currentClip = marker != null ? marker.narrationClip : null;
+
+        if (replayButton != null)
+        {
+            replayButton.gameObject.SetActive(currentClip != null);
+            replayButton.transform.SetAsLastSibling();
+        }
+
+        if (currentClip == null)
+            return;
+
+        Replay();
+    }
+
+    public void Replay()
+    {
+        if (currentClip == null)
+        {
+            if (replayButton != null)
+                replayButton.gameObject.SetActive(false);
+            return;
+        }
+
+        EnsureAudioSource();
+        audioSource.Stop();
+        audioSource.clip = currentClip;
+        audioSource.volume = volume;
+        audioSource.time = 0f;
+        audioSource.Play();
+    }
+
+    public void StopNarration()
+    {
+        StopAudioOnly();
+        currentClip = null;
+
+        if (replayButton != null)
+            replayButton.gameObject.SetActive(false);
+    }
+
+    private void StopAudioOnly()
+    {
+        EnsureAudioSource();
+        audioSource.Stop();
+        audioSource.clip = null;
+    }
+
+    private void UpdateReplayButtonLabel()
+    {
+        if (replayText == null)
+            return;
+
+        replayText.text = replayButtonLabel;
+        if (replayText.font == null)
+            replayText.font = TMP_Settings.defaultFontAsset;
+        replayText.raycastTarget = false;
+    }
+
+    private void OnDestroy()
+    {
+        if (replayButton != null)
+            replayButton.onClick.RemoveListener(Replay);
+    }
+}
