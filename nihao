@@ -1,0 +1,1584 @@
+using UnityEngine;
+using UnityEngine.UI;
+using TMPro;
+using UnityEngine.EventSystems;
+using System;
+using System.Collections;
+
+#if ENABLE_INPUT_SYSTEM
+using UnityEngine.InputSystem;
+#endif
+
+public class MapPOIManager : MonoBehaviour
+{
+    [Header("1. Camera")]
+    public Camera mapCamera;
+    public LayerMask markerLayers = ~0;
+    public float maxRayDistance = 100000f;
+
+    [Header("2. Information panel - fixed layout")]
+    public GameObject infoPanel;
+    public TMP_Text titleText;
+    public TMP_Text descriptionText;
+    [Min(100f)] public float panelWidth = 900f;
+    [Min(100f)] public float panelHeight = 1150f;
+    [Min(0f)] public float panelPosX = 950f;
+    public float panelPosY = 0f;
+
+    [Header("3. Images")]
+    public Image photoImage;
+    public Button previousPhotoButton;
+    public Button nextPhotoButton;
+
+    [Header("4. Buttons")]
+    public Button closeButton;
+    public bool closeOnEmptyClick = false;
+
+    [Header("5. UI animation")]
+    public bool autoStylePanel = true;
+    [Min(0.05f)] public float panelAnimationDuration = 0.52f;
+    [Min(0.05f)] public float viewerAnimationDuration = 0.42f;
+    [Min(0f)] public float photoTransitionDuration = 0.22f;
+
+    [Header("6. Fullscreen image zoom")]
+    [Min(1f)] public float minViewerZoom = 1f;
+    [Min(1.1f)] public float maxViewerZoom = 5f;
+    [Min(0.0001f)] public float mouseZoomSpeed = 0.002f;
+    [Min(0.0001f)] public float pinchZoomSpeed = 0.002f;
+    [Min(1f)] public float zoomSmoothness = 14f;
+    [Min(1f)] public float panSmoothness = 18f;
+
+    [Header("7. Audio narration")]
+    public POINarrationController narrationController;
+
+    [Header("8. Cinematic camera focus")]
+    [Tooltip("Kéo component ConCoMapCameraController trên camera rig vào đây.")]
+    public ConCoMapCameraController mapCameraController;
+    public bool focusCameraOnPOI = true;
+    [Min(1f)] public float focusZoomDistance = 15f;
+    [Min(0.2f)] public float focusDuration = 1.25f;
+
+    private MapPOIMarker selectedMarker;
+    private bool interactionEnabled = true;
+    private int currentPhotoIndex;
+
+    private Canvas uiCanvas;
+    private RectTransform panelRect;
+    private CanvasGroup panelCanvasGroup;
+    private Vector2 panelShownPosition;
+
+    private Coroutine panelAnimation;
+    private Coroutine photoAnimation;
+    private Coroutine viewerAnimation;
+    private Coroutine descriptionLayoutRoutine;
+
+    private Button photoButton;
+    private CanvasGroup photoCanvasGroup;
+
+    private GameObject descriptionScrollRoot;
+    private RectTransform descriptionViewport;
+    private RectTransform descriptionContent;
+    private ScrollRect descriptionScrollRect;
+
+    private TMP_Text photoCounterText;
+
+    private GameObject viewerRoot;
+    private CanvasGroup viewerCanvasGroup;
+    private RectTransform viewerImageViewport;
+    private Image enlargedPhotoImage;
+    private TMP_Text viewerTitle;
+    private TMP_Text viewerCounter;
+
+    private Button viewerPreviousButton;
+    private Button viewerNextButton;
+    private Button viewerCloseButton;
+    private Button viewerZoomInButton;
+    private Button viewerZoomOutButton;
+    private Button viewerResetZoomButton;
+
+    private float viewerZoom = 1f;
+    private float viewerZoomTarget = 1f;
+    private Vector2 viewerPan;
+    private Vector2 viewerPanTarget;
+    private bool viewerDragging;
+    private Vector2 lastViewerPointer;
+    private float previousPinchDistance;
+
+    private Camera UICamera
+    {
+        get
+        {
+            if (uiCanvas == null || uiCanvas.renderMode == RenderMode.ScreenSpaceOverlay)
+                return null;
+            return uiCanvas.worldCamera;
+        }
+    }
+
+    private void OnValidate()
+    {
+        // Tự chuyển giá trị cũ 50 của bản trước sang giá trị mới 950.
+        // Việc này xử lý cả component đã tồn tại trong Scene, không chỉ giá trị mặc định.
+        if (Mathf.Approximately(panelPosX, 50f))
+            panelPosX = 950f;
+        if (Mathf.Approximately(panelWidth, 1000f))
+            panelWidth = 900f;
+        if (Mathf.Approximately(focusZoomDistance, 24f))
+            focusZoomDistance = 15f;
+        if (Mathf.Approximately(focusDuration, 1.55f))
+            focusDuration = 1.25f;
+
+        if (infoPanel == null)
+            return;
+
+        RectTransform rect = infoPanel.GetComponent<RectTransform>();
+        Canvas parentCanvas = infoPanel.GetComponentInParent<Canvas>();
+        RectTransform canvasRect = parentCanvas != null
+            ? parentCanvas.GetComponent<RectTransform>()
+            : null;
+
+        if (rect == null || canvasRect == null)
+            return;
+
+        // Giữ Panel Pos X = 950 như cấu hình, nhưng tự co/rút panel theo Canvas.
+        // Điều này tránh panel bị đẩy ra ngoài Game View khi cửa sổ/độ phân giải nhỏ.
+        CalculateResponsivePanelLayout(canvasRect.rect.size, out Vector2 size, out Vector2 position);
+
+        rect.anchorMin = new Vector2(0f, 0.5f);
+        rect.anchorMax = new Vector2(0f, 0.5f);
+        rect.pivot = new Vector2(0f, 0.5f);
+        rect.sizeDelta = size;
+        rect.anchoredPosition = position;
+    }
+
+    private void CalculateResponsivePanelLayout(Vector2 canvasSize, out Vector2 size, out Vector2 position)
+    {
+        float canvasWidth = canvasSize.x > 1f ? canvasSize.x : Screen.width;
+        float canvasHeight = canvasSize.y > 1f ? canvasSize.y : Screen.height;
+
+        const float horizontalMargin = 24f;
+        const float verticalMargin = 20f;
+
+        bool portrait = canvasHeight > canvasWidth;
+        float availableWidth = Mathf.Max(1f, canvasWidth - horizontalMargin * 2f);
+        float availableHeight = Mathf.Max(1f, canvasHeight - verticalMargin * 2f);
+
+        float responsiveWidth;
+        float responsiveHeight = Mathf.Min(panelHeight, availableHeight);
+        float responsiveX;
+
+        if (portrait)
+        {
+            // Điện thoại: panel chiếm chiều ngang khả dụng, không bị cắt cạnh.
+            responsiveWidth = availableWidth;
+            responsiveHeight = Mathf.Min(responsiveHeight, canvasHeight * 0.78f);
+            responsiveX = horizontalMargin;
+        }
+        else
+        {
+            // Desktop: giữ tỷ lệ panel khoảng 45-48% chiều ngang.
+            responsiveWidth = Mathf.Min(panelWidth, canvasWidth * 0.48f);
+            responsiveWidth = Mathf.Min(responsiveWidth, availableWidth);
+            responsiveX = Mathf.Clamp(
+                panelPosX,
+                horizontalMargin,
+                Mathf.Max(horizontalMargin, canvasWidth - responsiveWidth - horizontalMargin));
+        }
+
+        size = new Vector2(responsiveWidth, responsiveHeight);
+        position = new Vector2(responsiveX, panelPosY);
+    }
+
+    private void Awake()
+    {
+        if (mapCamera == null)
+            mapCamera = Camera.main;
+
+        // Prefer the controller that is actually above the assigned Main Camera
+        // in the Hierarchy. FindFirstObjectByType can select another rig if the
+        // scene contains a duplicate or an inactive test camera.
+        ConCoMapCameraController controllerOnThisCamera = mapCamera != null
+            ? mapCamera.GetComponentInParent<ConCoMapCameraController>(true)
+            : null;
+
+        if (controllerOnThisCamera != null)
+            mapCameraController = controllerOnThisCamera;
+        else if (mapCameraController == null)
+            mapCameraController = FindFirstObjectByType<ConCoMapCameraController>();
+
+        if (mapCameraController != null)
+        {
+            if (mapCameraController.mainCamera == null && mapCamera != null)
+                mapCameraController.mainCamera = mapCamera;
+
+            // Physics selection and camera movement must use the exact same camera.
+            if (mapCameraController.mainCamera != null)
+                mapCamera = mapCameraController.mainCamera;
+
+            if (mapCameraController.poiManager == null)
+                mapCameraController.poiManager = this;
+        }
+        else if (focusCameraOnPOI)
+        {
+            Debug.LogError("MapPOIManager: Không tìm thấy ConCoMapCameraController điều khiển Main Camera. Hãy gắn controller vào CameraRig hoặc gán đúng trong Inspector.", this);
+        }
+
+        if (Mathf.Approximately(focusZoomDistance, 24f))
+            focusZoomDistance = 15f;
+        if (Mathf.Approximately(focusDuration, 1.55f))
+            focusDuration = 1.25f;
+
+        if (infoPanel == null)
+        {
+            Debug.LogError("MapPOIManager: Gán InfoPanel vào Inspector.", this);
+            return;
+        }
+
+        panelRect = infoPanel.GetComponent<RectTransform>();
+        panelCanvasGroup = infoPanel.GetComponent<CanvasGroup>();
+
+        if (panelRect == null)
+        {
+            Debug.LogError("MapPOIManager: InfoPanel cần RectTransform.", this);
+            return;
+        }
+
+        if (panelCanvasGroup == null)
+            panelCanvasGroup = infoPanel.AddComponent<CanvasGroup>();
+
+        uiCanvas = infoPanel.GetComponentInParent<Canvas>();
+
+        if (uiCanvas == null)
+        {
+            Debug.LogError("MapPOIManager: InfoPanel phải nằm bên trong Canvas.", this);
+            return;
+        }
+
+        BuildDescriptionScroll();
+
+        if (autoStylePanel)
+            BuildPanelDesign();
+        else
+            ApplyFixedPanelRect();
+
+        infoPanel.SetActive(false);
+        panelCanvasGroup.alpha = 0f;
+        panelCanvasGroup.interactable = false;
+        panelCanvasGroup.blocksRaycasts = false;
+
+        if (closeButton != null)
+            closeButton.onClick.AddListener(Hide);
+
+        if (nextPhotoButton != null)
+            nextPhotoButton.onClick.AddListener(NextPhoto);
+
+        if (previousPhotoButton != null)
+            previousPhotoButton.onClick.AddListener(PreviousPhoto);
+
+        SetupPhotoButton();
+
+        if (narrationController == null)
+            narrationController = GetComponent<POINarrationController>();
+
+        // Tự tạo controller nếu người dùng chưa gắn thủ công.
+        // Nhờ vậy nút nghe lại luôn được khởi tạo cùng InfoPanel.
+        if (narrationController == null)
+            narrationController = gameObject.AddComponent<POINarrationController>();
+
+        // Apply the blue replay-button palette even when this component
+        // already existed in the Scene with older serialized color values.
+        narrationController.replayButtonColor = new Color32(13, 48, 31, 255);
+        narrationController.replayButtonHighlightColor = new Color32(13, 48, 31, 255);
+        narrationController.Initialize(infoPanel, GetUIFont());
+
+        BuildPhotoViewer();
+    }
+
+    private void OnEnable()
+    {
+        if (mapCameraController != null)
+            mapCameraController.MapClicked += HandleMapClick;
+    }
+
+    private void OnDisable()
+    {
+        if (mapCameraController != null)
+            mapCameraController.MapClicked -= HandleMapClick;
+    }
+
+    private void Update()
+    {
+        if (EscapePressed())
+        {
+            if (viewerRoot != null && viewerRoot.activeSelf)
+            {
+                ClosePhotoViewer();
+                return;
+            }
+
+            if (infoPanel != null && infoPanel.activeSelf)
+            {
+                Hide();
+                return;
+            }
+        }
+
+        if (viewerRoot != null && viewerRoot.activeSelf)
+        {
+            HandleViewerInput();
+            UpdateViewerTransform();
+        }
+    }
+
+    private void HandleMapClick(Vector2 screenPosition)
+    {
+        if (!interactionEnabled || mapCamera == null)
+            return;
+
+        if (viewerRoot != null && viewerRoot.activeSelf)
+            return;
+
+        if (IsPointerOverUIAt(screenPosition))
+            return;
+
+        TrySelectMarker(screenPosition);
+    }
+
+    /// <summary>
+    /// Menu gọi hàm này để khóa/mở thao tác chọn POI.
+    /// Không disable component, vì component cần Awake để dựng UI và nút replay.
+    /// </summary>
+    public void SetInteractionEnabled(bool value)
+    {
+        interactionEnabled = value;
+
+        if (!value)
+        {
+            if (viewerRoot != null && viewerRoot.activeSelf)
+                ClosePhotoViewer();
+
+            if (selectedMarker != null)
+                Hide();
+        }
+    }
+
+    // =====================================================
+    // INPUT
+    // =====================================================
+
+    private bool EscapePressed()
+    {
+#if ENABLE_INPUT_SYSTEM
+        if (Keyboard.current != null && Keyboard.current.escapeKey.wasPressedThisFrame)
+            return true;
+#endif
+#if ENABLE_LEGACY_INPUT_MANAGER
+        if (Input.GetKeyDown(KeyCode.Escape))
+            return true;
+#endif
+        return false;
+    }
+
+    public bool IsPointerInsideInfoPanel(Vector2 position)
+    {
+        // Fullscreen photo viewer owns all pointer input while it is visible.
+        if (viewerRoot != null && viewerRoot.activeInHierarchy)
+            return true;
+
+        if (infoPanel == null || !infoPanel.activeInHierarchy)
+            return false;
+
+        RectTransform rect = infoPanel.GetComponent<RectTransform>();
+        return rect != null && RectTransformUtility.RectangleContainsScreenPoint(
+            rect, position, UICamera);
+    }
+
+    private bool IsPointerOverUIAt(Vector2 position)
+    {
+        if (IsPointerInsideInfoPanel(position))
+            return true;
+
+        if (EventSystem.current == null)
+            return false;
+
+        PointerEventData data = new PointerEventData(EventSystem.current) { position = position };
+        var results = new System.Collections.Generic.List<RaycastResult>();
+        EventSystem.current.RaycastAll(data, results);
+
+        for (int i = 0; i < results.Count; i++)
+        {
+            if (!(results[i].module is GraphicRaycaster))
+                continue;
+
+            GameObject hit = results[i].gameObject;
+            if (hit.GetComponentInParent<Selectable>() != null)
+                return true;
+            if (hit.GetComponentInParent<ScrollRect>() != null)
+                return true;
+        }
+
+        // Image/Text trang trí phủ trên bản đồ không chặn click POI.
+        return false;
+    }
+
+    // =====================================================
+    // PANEL DESIGN
+    // =====================================================
+
+    private void ApplyFixedPanelRect()
+    {
+        // Đảm bảo Scene cũ còn lưu 50 cũng được chuyển sang 950 khi vào Play.
+        if (Mathf.Approximately(panelPosX, 50f))
+            panelPosX = 950f;
+        if (Mathf.Approximately(panelWidth, 1000f))
+            panelWidth = 900f;
+
+        // Panel Pos X giữ giá trị yêu cầu 950. Tọa độ hiển thị được clamp
+        // theo kích thước Canvas để không bị tràn khỏi Game View.
+        RectTransform canvasRect = uiCanvas != null
+            ? uiCanvas.GetComponent<RectTransform>()
+            : null;
+        Vector2 canvasSize = canvasRect != null
+            ? canvasRect.rect.size
+            : new Vector2(Screen.width, Screen.height);
+
+        CalculateResponsivePanelLayout(canvasSize, out Vector2 responsiveSize, out Vector2 responsivePosition);
+
+        panelRect.anchorMin = new Vector2(0f, 0.5f);
+        panelRect.anchorMax = new Vector2(0f, 0.5f);
+        panelRect.pivot = new Vector2(0f, 0.5f);
+        panelRect.sizeDelta = responsiveSize;
+
+        panelShownPosition = responsivePosition;
+        panelRect.anchoredPosition = panelShownPosition;
+    }
+
+    private void BuildPanelDesign()
+    {
+        if (infoPanel == null || panelRect == null || uiCanvas == null)
+            return;
+
+        ApplyFixedPanelRect();
+
+        Image background = infoPanel.GetComponent<Image>();
+        if (background == null)
+            background = infoPanel.AddComponent<Image>();
+
+        // InfoPanel matches the ListPanel blue: RGB(77, 78, 200), Alpha 248.
+        background.color = new Color32(77, 78, 200, 248);
+        background.raycastTarget = true;
+
+        // Remove these labels if an earlier version left them in the panel.
+        RemoveDirectPanelChild("PanelHeader");
+        RemoveDirectPanelChild("LocationEyebrow");
+
+        Shadow shadow = infoPanel.GetComponent<Shadow>();
+        if (shadow == null)
+            shadow = infoPanel.AddComponent<Shadow>();
+        shadow.effectColor = new Color(0f, 0f, 0f, 0.30f);
+        shadow.effectDistance = new Vector2(-10f, -7f);
+
+        // Large editorial photograph at the top of the location card.
+        PlaceDirectChild(photoImage != null ? photoImage.rectTransform : null,
+            new Vector2(0.055f, 0.585f), new Vector2(0.945f, 0.875f), Vector2.zero);
+        if (photoImage != null)
+        {
+            photoImage.preserveAspect = true;
+            photoImage.color = Color.white;
+            Outline photoOutline = photoImage.GetComponent<Outline>();
+            if (photoOutline == null)
+                photoOutline = photoImage.gameObject.AddComponent<Outline>();
+            photoOutline.effectColor = new Color32(199, 174, 126, 55);
+            photoOutline.effectDistance = new Vector2(1f, -1f);
+            photoOutline.useGraphicAlpha = true;
+        }
+
+        // Keep only the location title; the extra header and eyebrow are removed.
+        PlaceDirectChild(titleText != null ? titleText.rectTransform : null,
+            new Vector2(0.07f, 0.475f), new Vector2(0.93f, 0.575f), Vector2.zero);
+        if (titleText != null)
+        {
+            titleText.color = new Color32(255, 249, 0, 255);
+            titleText.fontSize = 39f;
+            titleText.fontStyle = FontStyles.Normal;
+            titleText.alignment = TextAlignmentOptions.Left;
+            titleText.textWrappingMode = TextWrappingModes.Normal;
+            titleText.enableAutoSizing = true;
+            titleText.fontSizeMin = 25f;
+            titleText.fontSizeMax = 40f;
+            titleText.characterSpacing = 0.3f;
+        }
+
+        // Fine divider, not a boxed content container.
+        GameObject lineObject = new GameObject("WarmDivider", typeof(RectTransform), typeof(Image));
+        lineObject.transform.SetParent(infoPanel.transform, false);
+        Image line = lineObject.GetComponent<Image>();
+        line.color = new Color32(190, 166, 121, 135);
+        line.raycastTarget = false;
+        PlaceDirectChild(line.rectTransform,
+            new Vector2(0.07f, 0.415f), new Vector2(0.93f, 0.417f), Vector2.zero);
+
+        if (descriptionText != null)
+        {
+            descriptionText.color = new Color32(255, 249, 0, 255);
+            descriptionText.fontSize = 18f;
+            descriptionText.alignment = TextAlignmentOptions.TopLeft;
+            descriptionText.textWrappingMode = TextWrappingModes.Normal;
+            descriptionText.overflowMode = TextOverflowModes.Overflow;
+            descriptionText.raycastTarget = false;
+            descriptionText.lineSpacing = 4f;
+        }
+
+        // Give the description more whitespace.
+        if (descriptionScrollRoot != null)
+        {
+            RectTransform scrollRect = descriptionScrollRoot.GetComponent<RectTransform>();
+            if (scrollRect != null)
+            {
+                scrollRect.anchorMin = new Vector2(0.07f, 0.16f);
+                scrollRect.anchorMax = new Vector2(0.93f, 0.385f);
+                scrollRect.offsetMin = Vector2.zero;
+                scrollRect.offsetMax = Vector2.zero;
+            }
+        }
+
+        PlaceDirectChild(previousPhotoButton != null ? previousPhotoButton.GetComponent<RectTransform>() : null,
+            new Vector2(0.105f, 0.73f), new Vector2(0.105f, 0.73f), new Vector2(54f, 54f));
+        PlaceDirectChild(nextPhotoButton != null ? nextPhotoButton.GetComponent<RectTransform>() : null,
+            new Vector2(0.895f, 0.73f), new Vector2(0.895f, 0.73f), new Vector2(54f, 54f));
+        PlaceDirectChild(closeButton != null ? closeButton.GetComponent<RectTransform>() : null,
+            new Vector2(0.93f, 0.95f), new Vector2(0.93f, 0.95f), new Vector2(44f, 44f));
+
+        Color quietButton = new Color32(27, 45, 38, 235);
+        StyleButton(previousPhotoButton, "‹", quietButton, 30f);
+        StyleButton(nextPhotoButton, "›", quietButton, 30f);
+        StyleButton(closeButton, "×", new Color32(39, 54, 45, 225), 28f);
+
+        // Photo count floats quietly over the bottom-right of the image.
+        GameObject counterBackground = new GameObject(
+            "PhotoCounterBackground", typeof(RectTransform), typeof(Image));
+        counterBackground.transform.SetParent(infoPanel.transform, false);
+        Image counterBG = counterBackground.GetComponent<Image>();
+        counterBG.color = new Color(0.055f, 0.085f, 0.068f, 0.86f);
+        counterBG.raycastTarget = false;
+        PlaceDirectChild(counterBG.rectTransform,
+            new Vector2(0.78f, 0.598f), new Vector2(0.93f, 0.642f), Vector2.zero);
+
+        photoCounterText = CreateTMPLabel(
+            "PhotoCounter", counterBackground.transform, "01 / 01", 13f,
+            new Color32(230, 218, 187, 255), TextAlignmentOptions.Center);
+        photoCounterText.fontStyle = FontStyles.Bold;
+        photoCounterText.characterSpacing = 1f;
+        photoCounterText.rectTransform.anchorMin = Vector2.zero;
+        photoCounterText.rectTransform.anchorMax = Vector2.one;
+        photoCounterText.rectTransform.offsetMin = Vector2.zero;
+        photoCounterText.rectTransform.offsetMax = Vector2.zero;
+    }
+
+    private void RemoveDirectPanelChild(string childName)
+    {
+        if (infoPanel == null)
+            return;
+
+        Transform child = infoPanel.transform.Find(childName);
+        if (child == null)
+            return;
+
+        if (Application.isPlaying)
+            Destroy(child.gameObject);
+        else
+            DestroyImmediate(child.gameObject);
+    }
+
+    private void PlaceDirectChild(RectTransform rect, Vector2 anchorMin, Vector2 anchorMax, Vector2 size)
+    {
+        if (rect == null || infoPanel == null || rect.parent != infoPanel.transform)
+            return;
+
+        rect.anchorMin = anchorMin;
+        rect.anchorMax = anchorMax;
+        rect.pivot = new Vector2(0.5f, 0.5f);
+        rect.anchoredPosition = Vector2.zero;
+        rect.sizeDelta = size;
+    }
+
+    private TMP_FontAsset GetUIFont()
+    {
+        if (titleText != null && titleText.font != null)
+            return titleText.font;
+        if (descriptionText != null && descriptionText.font != null)
+            return descriptionText.font;
+        return TMP_Settings.defaultFontAsset;
+    }
+
+    private TMP_Text CreateTMPLabel(string objectName, Transform parent, string value,
+        float fontSize, Color color, TextAlignmentOptions alignment)
+    {
+        GameObject labelObject = new GameObject(
+            objectName, typeof(RectTransform), typeof(TextMeshProUGUI));
+        labelObject.transform.SetParent(parent, false);
+
+        TextMeshProUGUI label = labelObject.GetComponent<TextMeshProUGUI>();
+        label.text = value;
+        label.font = GetUIFont();
+        label.fontSize = fontSize;
+        label.color = color;
+        label.alignment = alignment;
+        label.raycastTarget = false;
+        label.textWrappingMode = TextWrappingModes.Normal;
+        return label;
+    }
+
+    private void StyleButton(Button button, string label, Color backgroundColor, float fontSize)
+    {
+        if (button == null)
+            return;
+
+        Image buttonImage = button.GetComponent<Image>();
+        if (buttonImage == null)
+            buttonImage = button.gameObject.AddComponent<Image>();
+
+        buttonImage.color = backgroundColor;
+        button.targetGraphic = buttonImage;
+        button.transition = Selectable.Transition.ColorTint;
+
+        ColorBlock colors = button.colors;
+        colors.normalColor = backgroundColor;
+        colors.highlightedColor = Color.Lerp(backgroundColor, Color.white, 0.18f);
+        colors.pressedColor = Color.Lerp(backgroundColor, Color.black, 0.22f);
+        colors.selectedColor = backgroundColor;
+        colors.fadeDuration = 0.12f;
+        button.colors = colors;
+
+        TMP_Text buttonText = button.GetComponentInChildren<TMP_Text>(true);
+        if (buttonText == null)
+            buttonText = CreateTMPLabel("ButtonLabel", button.transform, label,
+                fontSize, Color.white, TextAlignmentOptions.Center);
+
+        buttonText.text = label;
+        buttonText.font = GetUIFont();
+        buttonText.fontSize = fontSize;
+        buttonText.fontStyle = FontStyles.Bold;
+        buttonText.color = Color.white;
+        buttonText.alignment = TextAlignmentOptions.Center;
+        buttonText.raycastTarget = false;
+
+        RectTransform textRect = buttonText.rectTransform;
+        textRect.anchorMin = Vector2.zero;
+        textRect.anchorMax = Vector2.one;
+        textRect.pivot = new Vector2(0.5f, 0.5f);
+        textRect.anchoredPosition = Vector2.zero;
+        textRect.sizeDelta = Vector2.zero;
+    }
+
+    // =====================================================
+    // DESCRIPTION SCROLL
+    // =====================================================
+
+    private void BuildDescriptionScroll()
+    {
+        if (descriptionText == null || infoPanel == null || descriptionScrollRoot != null)
+            return;
+
+        descriptionScrollRoot = new GameObject(
+            "DescriptionScroll", typeof(RectTransform), typeof(ScrollRect));
+        descriptionScrollRoot.transform.SetParent(infoPanel.transform, false);
+
+        RectTransform rootRect = descriptionScrollRoot.GetComponent<RectTransform>();
+        rootRect.anchorMin = new Vector2(0.07f, 0.12f);
+        rootRect.anchorMax = new Vector2(0.93f, 0.385f);
+        rootRect.pivot = new Vector2(0.5f, 0.5f);
+        rootRect.anchoredPosition = Vector2.zero;
+        rootRect.sizeDelta = Vector2.zero;
+
+        GameObject viewportObject = new GameObject(
+            "DescriptionViewport", typeof(RectTransform), typeof(Image), typeof(RectMask2D));
+        viewportObject.transform.SetParent(descriptionScrollRoot.transform, false);
+
+        descriptionViewport = viewportObject.GetComponent<RectTransform>();
+        descriptionViewport.anchorMin = Vector2.zero;
+        descriptionViewport.anchorMax = Vector2.one;
+        descriptionViewport.offsetMin = Vector2.zero;
+        descriptionViewport.offsetMax = Vector2.zero;
+
+        Image viewportImage = viewportObject.GetComponent<Image>();
+        viewportImage.color = new Color32(255, 255, 255, 4);
+        viewportImage.raycastTarget = true;
+
+        GameObject contentObject = new GameObject("DescriptionContent", typeof(RectTransform));
+        contentObject.transform.SetParent(descriptionViewport, false);
+
+        descriptionContent = contentObject.GetComponent<RectTransform>();
+        descriptionContent.anchorMin = new Vector2(0f, 1f);
+        descriptionContent.anchorMax = new Vector2(1f, 1f);
+        descriptionContent.pivot = new Vector2(0.5f, 1f);
+        descriptionContent.anchoredPosition = Vector2.zero;
+        descriptionContent.sizeDelta = Vector2.zero;
+
+        descriptionText.transform.SetParent(descriptionContent, false);
+
+        RectTransform textRect = descriptionText.rectTransform;
+        textRect.anchorMin = new Vector2(0f, 1f);
+        textRect.anchorMax = new Vector2(1f, 1f);
+        textRect.pivot = new Vector2(0.5f, 1f);
+        textRect.anchoredPosition = Vector2.zero;
+        textRect.sizeDelta = Vector2.zero;
+
+        descriptionText.textWrappingMode = TextWrappingModes.Normal;
+        descriptionText.overflowMode = TextOverflowModes.Overflow;
+        descriptionText.raycastTarget = false;
+
+        descriptionScrollRect = descriptionScrollRoot.GetComponent<ScrollRect>();
+        descriptionScrollRect.content = descriptionContent;
+        descriptionScrollRect.viewport = descriptionViewport;
+        descriptionScrollRect.horizontal = false;
+        descriptionScrollRect.vertical = true;
+        descriptionScrollRect.movementType = ScrollRect.MovementType.Elastic;
+        descriptionScrollRect.elasticity = 0.12f;
+        descriptionScrollRect.inertia = true;
+        descriptionScrollRect.decelerationRate = 0.12f;
+        descriptionScrollRect.scrollSensitivity = 35f;
+    }
+
+    private IEnumerator RefreshDescriptionLayout()
+    {
+        yield return null;
+        yield return new WaitForEndOfFrame();
+        Canvas.ForceUpdateCanvases();
+
+        if (descriptionText == null || descriptionViewport == null || descriptionContent == null)
+        {
+            descriptionLayoutRoutine = null;
+            yield break;
+        }
+
+        float width = Mathf.Max(100f, descriptionViewport.rect.width);
+        Vector2 preferred = descriptionText.GetPreferredValues(
+            descriptionText.text, width, Mathf.Infinity);
+        float textHeight = Mathf.Max(40f, preferred.y + 16f);
+
+        descriptionText.rectTransform.SetSizeWithCurrentAnchors(
+            RectTransform.Axis.Vertical, textHeight);
+
+        float contentHeight = Mathf.Max(descriptionViewport.rect.height, textHeight);
+        descriptionContent.SetSizeWithCurrentAnchors(
+            RectTransform.Axis.Vertical, contentHeight);
+
+        Canvas.ForceUpdateCanvases();
+
+        if (descriptionScrollRect != null)
+            descriptionScrollRect.verticalNormalizedPosition = 1f;
+
+        descriptionLayoutRoutine = null;
+    }
+
+    // =====================================================
+    // PHOTO BUTTON AND PANEL ANIMATION
+    // =====================================================
+
+    private void SetupPhotoButton()
+    {
+        if (photoImage == null)
+            return;
+
+        photoImage.preserveAspect = true;
+        photoImage.raycastTarget = true;
+
+        photoButton = photoImage.GetComponent<Button>();
+        if (photoButton == null)
+            photoButton = photoImage.gameObject.AddComponent<Button>();
+
+        photoButton.targetGraphic = photoImage;
+        photoButton.transition = Selectable.Transition.None;
+        photoButton.onClick.AddListener(OpenPhotoViewer);
+
+        photoCanvasGroup = photoImage.GetComponent<CanvasGroup>();
+        if (photoCanvasGroup == null)
+            photoCanvasGroup = photoImage.gameObject.AddComponent<CanvasGroup>();
+    }
+
+    private void StartPanelAnimation(bool show)
+    {
+        if (infoPanel == null || panelCanvasGroup == null || panelRect == null)
+            return;
+
+        if (panelAnimation != null)
+            StopCoroutine(panelAnimation);
+
+        if (show && !infoPanel.activeSelf)
+        {
+            infoPanel.SetActive(true);
+            panelCanvasGroup.alpha = 0f;
+            panelRect.anchoredPosition = panelShownPosition + new Vector2(76f, 0f);
+            panelRect.localScale = Vector3.one * 0.985f;
+        }
+
+        panelAnimation = StartCoroutine(AnimatePanel(show));
+    }
+
+    private IEnumerator AnimatePanel(bool show)
+    {
+        Vector2 startPosition = panelRect.anchoredPosition;
+        Vector2 endPosition = show ? panelShownPosition : panelShownPosition + new Vector2(76f, 0f);
+        float startAlpha = panelCanvasGroup.alpha;
+        float endAlpha = show ? 1f : 0f;
+        Vector3 startScale = panelRect.localScale;
+        Vector3 endScale = show ? Vector3.one : Vector3.one * 0.985f;
+
+        if (!show)
+            panelCanvasGroup.interactable = false;
+
+        float timer = 0f;
+        while (timer < panelAnimationDuration)
+        {
+            timer += Time.unscaledDeltaTime;
+            float t = Mathf.Clamp01(timer / panelAnimationDuration);
+            float eased = 1f - Mathf.Pow(1f - t, 4f);
+
+            panelCanvasGroup.alpha = Mathf.Lerp(startAlpha, endAlpha, eased);
+            panelRect.anchoredPosition = Vector2.Lerp(startPosition, endPosition, eased);
+            panelRect.localScale = Vector3.Lerp(startScale, endScale, eased);
+            yield return null;
+        }
+
+        panelCanvasGroup.alpha = endAlpha;
+        panelRect.anchoredPosition = endPosition;
+        panelRect.localScale = endScale;
+        panelCanvasGroup.interactable = show;
+        panelCanvasGroup.blocksRaycasts = show;
+
+        if (!show)
+            infoPanel.SetActive(false);
+
+        panelAnimation = null;
+    }
+
+    // =====================================================
+    // MAP POI SELECTION
+    // =====================================================
+
+    private void TrySelectMarker(Vector2 pointerPosition)
+    {
+        // Marker sprites are billboarded and kept at a fixed screen size.
+        // Picking by their projected screen centre avoids a different POI's
+        // enlarged SphereCollider winning the raycast when icons overlap in depth.
+        MapPOIMarker[] markers = FindObjectsByType<MapPOIMarker>(FindObjectsSortMode.None);
+        MapPOIMarker bestMarker = null;
+        float bestScreenDistance = float.PositiveInfinity;
+        float bestDepth = float.PositiveInfinity;
+
+        foreach (MapPOIMarker marker in markers)
+        {
+            if (marker == null || !marker.isActiveAndEnabled || !marker.gameObject.activeInHierarchy)
+                continue;
+
+            if ((markerLayers.value & (1 << marker.gameObject.layer)) == 0)
+                continue;
+
+            Vector3 markerWorldPoint = marker.transform.position;
+            SpriteRenderer markerRenderer = marker.GetComponent<SpriteRenderer>();
+            if (markerRenderer != null)
+                markerWorldPoint = markerRenderer.bounds.center;
+
+            Vector3 screenPoint = mapCamera.WorldToScreenPoint(markerWorldPoint);
+            if (screenPoint.z <= 0f)
+                continue;
+
+            if (!mapCamera.pixelRect.Contains(new Vector2(screenPoint.x, screenPoint.y)))
+                continue;
+
+            float clickRadius = Mathf.Max(18f, marker.screenSizePixels * 0.8f);
+            float screenDistance = Vector2.Distance(
+                pointerPosition,
+                new Vector2(screenPoint.x, screenPoint.y));
+
+            if (screenDistance > clickRadius)
+                continue;
+
+            bool isCloserOnScreen = screenDistance < bestScreenDistance - 0.01f;
+            bool sameScreenDistanceButNearer =
+                Mathf.Abs(screenDistance - bestScreenDistance) <= 0.01f && screenPoint.z < bestDepth;
+
+            if (isCloserOnScreen || sameScreenDistanceButNearer)
+            {
+                bestMarker = marker;
+                bestScreenDistance = screenDistance;
+                bestDepth = screenPoint.z;
+            }
+        }
+
+        if (bestMarker != null)
+        {
+            Show(bestMarker, bestMarker.transform.position);
+            return;
+        }
+
+        // Fallback for unusual custom marker pivots or collider setups.
+        Ray ray = mapCamera.ScreenPointToRay(pointerPosition);
+        RaycastHit[] hits = Physics.RaycastAll(
+            ray, maxRayDistance, markerLayers, QueryTriggerInteraction.Collide);
+
+        Array.Sort(hits, (a, b) => a.distance.CompareTo(b.distance));
+
+        foreach (RaycastHit hit in hits)
+        {
+            MapPOIMarker marker = hit.collider.GetComponentInParent<MapPOIMarker>();
+            if (marker != null)
+            {
+                Show(marker, marker.transform.position);
+                return;
+            }
+        }
+
+        if (closeOnEmptyClick)
+            Hide();
+    }
+
+    public void Show(MapPOIMarker marker)
+    {
+        if (marker == null)
+            return;
+
+        // The marker transform is the saved world location. Do not use the
+        // collider bounds here: collider size/offset is only for click detection.
+        Show(marker, marker.transform.position);
+    }
+
+    private void Show(MapPOIMarker marker, Vector3 focusPoint)
+    {
+        if (marker == null)
+            return;
+
+        selectedMarker = marker;
+        currentPhotoIndex = 0;
+
+        if (focusCameraOnPOI)
+        {
+            if (mapCameraController == null)
+            {
+                Debug.LogError("MapPOIManager: Đã chọn POI nhưng chưa có ConCoMapCameraController. Gán controller của Main Camera trong Inspector.", this);
+            }
+            else
+            {
+                mapCameraController.FocusOnPOI(
+                    focusPoint,
+                    focusZoomDistance,
+                    focusDuration);
+            }
+        }
+
+        if (titleText != null)
+            titleText.text = marker.locationName;
+
+        if (descriptionText != null)
+        {
+            descriptionText.text = marker.description;
+            if (descriptionLayoutRoutine != null)
+                StopCoroutine(descriptionLayoutRoutine);
+            descriptionLayoutRoutine = StartCoroutine(RefreshDescriptionLayout());
+        }
+
+        if (narrationController != null)
+        {
+            // Đảm bảo nút replay luôn được gắn lại nếu UI bị xóa/tạo lại.
+            narrationController.Initialize(infoPanel, GetUIFont());
+            narrationController.Play(marker);
+        }
+
+        UpdatePhoto();
+        StartPanelAnimation(true);
+    }
+
+    // =====================================================
+    // PHOTO DISPLAY AND NAVIGATION
+    // =====================================================
+
+    private void UpdatePhoto()
+    {
+        if (selectedMarker == null)
+            return;
+
+        Sprite[] photos = selectedMarker.photos;
+        int count = photos != null ? photos.Length : 0;
+
+        if (currentPhotoIndex >= count)
+            currentPhotoIndex = 0;
+
+        bool hasPhoto = count > 0 && photos[currentPhotoIndex] != null;
+
+        if (photoImage != null)
+        {
+            photoImage.gameObject.SetActive(true);
+            photoImage.color = hasPhoto ? Color.white : new Color32(35, 48, 60, 255);
+            SetPhotoAnimated(hasPhoto ? photos[currentPhotoIndex] : null);
+        }
+
+        if (photoButton != null)
+            photoButton.interactable = hasPhoto;
+
+        bool multiple = count > 1;
+        if (previousPhotoButton != null)
+            previousPhotoButton.gameObject.SetActive(multiple);
+        if (nextPhotoButton != null)
+            nextPhotoButton.gameObject.SetActive(multiple);
+
+        if (photoCounterText != null)
+            photoCounterText.text = count > 0
+                ? $"{currentPhotoIndex + 1:00} / {count:00}"
+                : "NO PHOTO";
+
+        ResetViewerZoom();
+        UpdateViewerContent();
+    }
+
+    private void SetPhotoAnimated(Sprite newSprite)
+    {
+        if (photoImage == null)
+            return;
+
+        if (photoAnimation != null)
+            StopCoroutine(photoAnimation);
+
+        if (photoTransitionDuration <= 0f || !photoImage.gameObject.activeInHierarchy)
+        {
+            photoImage.sprite = newSprite;
+            if (photoCanvasGroup != null)
+                photoCanvasGroup.alpha = 1f;
+            return;
+        }
+
+        photoAnimation = StartCoroutine(AnimatePhotoSwap(newSprite));
+    }
+
+    private IEnumerator AnimatePhotoSwap(Sprite newSprite)
+    {
+        if (photoImage == null)
+            yield break;
+
+        if (photoCanvasGroup == null)
+            photoCanvasGroup = photoImage.gameObject.AddComponent<CanvasGroup>();
+
+        float halfDuration = Mathf.Max(0.01f, photoTransitionDuration * 0.5f);
+        float timer = 0f;
+
+        while (timer < halfDuration)
+        {
+            timer += Time.unscaledDeltaTime;
+            photoCanvasGroup.alpha = 1f - Mathf.Clamp01(timer / halfDuration);
+            yield return null;
+        }
+
+        photoImage.sprite = newSprite;
+        photoImage.rectTransform.localScale = Vector3.one * 0.97f;
+        timer = 0f;
+
+        while (timer < halfDuration)
+        {
+            timer += Time.unscaledDeltaTime;
+            float t = Mathf.Clamp01(timer / halfDuration);
+            float eased = 1f - Mathf.Pow(1f - t, 3f);
+            photoCanvasGroup.alpha = eased;
+            photoImage.rectTransform.localScale = Vector3.Lerp(Vector3.one * 0.97f, Vector3.one, eased);
+            yield return null;
+        }
+
+        photoCanvasGroup.alpha = 1f;
+        photoImage.rectTransform.localScale = Vector3.one;
+        photoAnimation = null;
+    }
+
+    public void NextPhoto()
+    {
+        if (selectedMarker == null || selectedMarker.photos == null || selectedMarker.photos.Length <= 1)
+            return;
+
+        currentPhotoIndex++;
+        if (currentPhotoIndex >= selectedMarker.photos.Length)
+            currentPhotoIndex = 0;
+        UpdatePhoto();
+    }
+
+    public void PreviousPhoto()
+    {
+        if (selectedMarker == null || selectedMarker.photos == null || selectedMarker.photos.Length <= 1)
+            return;
+
+        currentPhotoIndex--;
+        if (currentPhotoIndex < 0)
+            currentPhotoIndex = selectedMarker.photos.Length - 1;
+        UpdatePhoto();
+    }
+
+    // =====================================================
+    // FULLSCREEN VIEWER BUILD
+    // =====================================================
+
+    private void BuildPhotoViewer()
+    {
+        if (uiCanvas == null)
+            return;
+
+        viewerRoot = new GameObject(
+            "PhotoViewerOverlay", typeof(RectTransform), typeof(Image), typeof(CanvasGroup));
+        viewerRoot.transform.SetParent(uiCanvas.transform, false);
+
+        RectTransform rootRect = viewerRoot.GetComponent<RectTransform>();
+        rootRect.anchorMin = Vector2.zero;
+        rootRect.anchorMax = Vector2.one;
+        rootRect.offsetMin = Vector2.zero;
+        rootRect.offsetMax = Vector2.zero;
+
+        Image background = viewerRoot.GetComponent<Image>();
+        background.color = new Color(0.018f, 0.030f, 0.024f, 0.97f);
+        background.raycastTarget = true;
+
+        viewerCanvasGroup = viewerRoot.GetComponent<CanvasGroup>();
+
+        GameObject viewportObject = new GameObject(
+            "ViewerImageViewport", typeof(RectTransform), typeof(Image), typeof(RectMask2D));
+        viewportObject.transform.SetParent(viewerRoot.transform, false);
+
+        viewerImageViewport = viewportObject.GetComponent<RectTransform>();
+        viewerImageViewport.anchorMin = new Vector2(0.12f, 0.14f);
+        viewerImageViewport.anchorMax = new Vector2(0.88f, 0.87f);
+        viewerImageViewport.offsetMin = Vector2.zero;
+        viewerImageViewport.offsetMax = Vector2.zero;
+
+        Image viewportBackground = viewportObject.GetComponent<Image>();
+        viewportBackground.color = new Color32(255, 255, 255, 3);
+        viewportBackground.raycastTarget = true;
+
+        GameObject imageObject = new GameObject(
+            "EnlargedPhoto", typeof(RectTransform), typeof(Image));
+        imageObject.transform.SetParent(viewerImageViewport, false);
+
+        enlargedPhotoImage = imageObject.GetComponent<Image>();
+        enlargedPhotoImage.preserveAspect = true;
+        enlargedPhotoImage.raycastTarget = false;
+
+        RectTransform imageRect = enlargedPhotoImage.rectTransform;
+        imageRect.anchorMin = Vector2.zero;
+        imageRect.anchorMax = Vector2.one;
+        imageRect.offsetMin = Vector2.zero;
+        imageRect.offsetMax = Vector2.zero;
+
+        viewerTitle = CreateTMPLabel("ViewerTitle", viewerRoot.transform,
+            "", 22f, Color.white, TextAlignmentOptions.Left);
+        viewerTitle.fontStyle = FontStyles.Bold;
+        SetViewerRect(viewerTitle.rectTransform,
+            new Vector2(0.045f, 0.92f), new Vector2(0.75f, 0.98f));
+
+        viewerCounter = CreateTMPLabel("ViewerCounter", viewerRoot.transform,
+            "", 15f, new Color32(211, 188, 143, 255), TextAlignmentOptions.Right);
+        SetViewerRect(viewerCounter.rectTransform,
+            new Vector2(0.79f, 0.025f), new Vector2(0.95f, 0.085f));
+
+        viewerPreviousButton = CreateViewerButton("ViewerPrevious", "‹",
+            new Vector2(0.055f, 0.5f), 64f, 64f, 36f);
+        viewerNextButton = CreateViewerButton("ViewerNext", "›",
+            new Vector2(0.945f, 0.5f), 64f, 64f, 36f);
+        viewerCloseButton = CreateViewerButton("ViewerClose", "×",
+            new Vector2(0.95f, 0.94f), 54f, 54f, 30f);
+
+        viewerZoomOutButton = CreateViewerButton("ViewerZoomOut", "−",
+            new Vector2(0.42f, 0.075f), 58f, 58f, 28f);
+        viewerResetZoomButton = CreateViewerButton("ViewerResetZoom", "↺",
+            new Vector2(0.50f, 0.075f), 58f, 58f, 26f);
+        viewerZoomInButton = CreateViewerButton("ViewerZoomIn", "+",
+            new Vector2(0.58f, 0.075f), 58f, 58f, 28f);
+
+        viewerPreviousButton.onClick.AddListener(PreviousPhoto);
+        viewerNextButton.onClick.AddListener(NextPhoto);
+        viewerCloseButton.onClick.AddListener(ClosePhotoViewer);
+        viewerZoomOutButton.onClick.AddListener(ZoomViewerOut);
+        viewerZoomInButton.onClick.AddListener(ZoomViewerIn);
+        viewerResetZoomButton.onClick.AddListener(ResetViewerZoom);
+
+        viewerRoot.SetActive(false);
+    }
+
+    private void SetViewerRect(RectTransform rect, Vector2 min, Vector2 max)
+    {
+        rect.anchorMin = min;
+        rect.anchorMax = max;
+        rect.offsetMin = Vector2.zero;
+        rect.offsetMax = Vector2.zero;
+    }
+
+    private Button CreateViewerButton(string objectName, string label,
+        Vector2 anchor, float width, float height, float fontSize)
+    {
+        GameObject buttonObject = new GameObject(
+            objectName, typeof(RectTransform), typeof(Image), typeof(Button));
+        buttonObject.transform.SetParent(viewerRoot.transform, false);
+
+        Button button = buttonObject.GetComponent<Button>();
+        RectTransform rect = buttonObject.GetComponent<RectTransform>();
+        rect.anchorMin = anchor;
+        rect.anchorMax = anchor;
+        rect.pivot = new Vector2(0.5f, 0.5f);
+        rect.anchoredPosition = Vector2.zero;
+        rect.sizeDelta = new Vector2(width, height);
+
+        StyleButton(button, label, new Color32(34, 51, 41, 245), fontSize);
+        return button;
+    }
+
+    // =====================================================
+    // FULLSCREEN VIEWER OPEN / CONTENT
+    // =====================================================
+
+    public void OpenPhotoViewer()
+    {
+        if (selectedMarker == null || selectedMarker.photos == null ||
+            selectedMarker.photos.Length == 0 ||
+            currentPhotoIndex >= selectedMarker.photos.Length ||
+            selectedMarker.photos[currentPhotoIndex] == null || viewerRoot == null)
+            return;
+
+        UpdateViewerContent();
+        ResetViewerZoom();
+
+        if (viewerAnimation != null)
+            StopCoroutine(viewerAnimation);
+
+        viewerRoot.SetActive(true);
+        viewerRoot.transform.SetAsLastSibling();
+        viewerCanvasGroup.alpha = 0f;
+        viewerCanvasGroup.interactable = true;
+        viewerCanvasGroup.blocksRaycasts = true;
+        enlargedPhotoImage.rectTransform.localScale = Vector3.one * 0.9f;
+
+        viewerAnimation = StartCoroutine(AnimateViewer(true));
+    }
+
+    private void UpdateViewerContent()
+    {
+        if (selectedMarker == null || selectedMarker.photos == null || selectedMarker.photos.Length == 0)
+            return;
+
+        int count = selectedMarker.photos.Length;
+        bool hasPhoto = currentPhotoIndex >= 0 && currentPhotoIndex < count &&
+                        selectedMarker.photos[currentPhotoIndex] != null;
+
+        if (enlargedPhotoImage != null)
+        {
+            enlargedPhotoImage.sprite = hasPhoto ? selectedMarker.photos[currentPhotoIndex] : null;
+            enlargedPhotoImage.enabled = hasPhoto;
+        }
+
+        if (viewerTitle != null)
+            viewerTitle.text = selectedMarker.locationName;
+
+        if (viewerCounter != null)
+            viewerCounter.text = $"{currentPhotoIndex + 1:00} / {count:00}";
+
+        bool multiple = count > 1;
+        if (viewerPreviousButton != null)
+            viewerPreviousButton.gameObject.SetActive(multiple);
+        if (viewerNextButton != null)
+            viewerNextButton.gameObject.SetActive(multiple);
+    }
+
+    // =====================================================
+    // FULLSCREEN ZOOM / PAN
+    // =====================================================
+
+    public void ZoomViewerIn() => SetViewerZoom(viewerZoomTarget + 0.4f);
+    public void ZoomViewerOut() => SetViewerZoom(viewerZoomTarget - 0.4f);
+
+    public void ResetViewerZoom()
+    {
+        viewerZoomTarget = 1f;
+        viewerPanTarget = Vector2.zero;
+    }
+
+    private void SetViewerZoom(float value)
+    {
+        viewerZoomTarget = Mathf.Clamp(value, minViewerZoom, maxViewerZoom);
+        if (viewerZoomTarget <= 1.01f)
+            viewerPanTarget = Vector2.zero;
+    }
+
+    private void UpdateViewerTransform()
+    {
+        if (enlargedPhotoImage == null || viewerImageViewport == null)
+            return;
+
+        float zoomT = 1f - Mathf.Exp(-zoomSmoothness * Time.unscaledDeltaTime);
+        float panT = 1f - Mathf.Exp(-panSmoothness * Time.unscaledDeltaTime);
+
+        viewerZoom = Mathf.Lerp(viewerZoom, viewerZoomTarget, zoomT);
+
+        Vector2 viewSize = viewerImageViewport.rect.size;
+        float maxX = viewSize.x * (viewerZoom - 1f) * 0.5f;
+        float maxY = viewSize.y * (viewerZoom - 1f) * 0.5f;
+
+        viewerPanTarget.x = Mathf.Clamp(viewerPanTarget.x, -maxX, maxX);
+        viewerPanTarget.y = Mathf.Clamp(viewerPanTarget.y, -maxY, maxY);
+        viewerPan = Vector2.Lerp(viewerPan, viewerPanTarget, panT);
+
+        RectTransform imageRect = enlargedPhotoImage.rectTransform;
+        imageRect.localScale = new Vector3(viewerZoom, viewerZoom, 1f);
+        imageRect.anchoredPosition = viewerPan;
+    }
+
+    private void PanViewer(Vector2 screenDelta)
+    {
+        if (viewerZoomTarget <= 1.01f)
+            return;
+
+        float scale = uiCanvas != null ? Mathf.Max(0.01f, uiCanvas.scaleFactor) : 1f;
+        viewerPanTarget += screenDelta / scale;
+    }
+
+    // =====================================================
+    // FULLSCREEN INPUT - MOUSE AND TOUCH
+    // =====================================================
+
+    private void HandleViewerInput()
+    {
+#if ENABLE_INPUT_SYSTEM
+        if (Touchscreen.current != null)
+        {
+            var touches = Touchscreen.current.touches;
+            bool firstDown = touches.Count > 0 && touches[0].press.isPressed;
+            bool secondDown = touches.Count > 1 && touches[1].press.isPressed;
+
+            if (firstDown && secondDown)
+            {
+                Vector2 first = touches[0].position.ReadValue();
+                Vector2 second = touches[1].position.ReadValue();
+                float distance = Vector2.Distance(first, second);
+                Vector2 center = (first + second) * 0.5f;
+
+                if (IsInsideViewerImage(center) && previousPinchDistance > 0f)
+                    SetViewerZoom(viewerZoomTarget + (distance - previousPinchDistance) * pinchZoomSpeed);
+
+                previousPinchDistance = distance;
+                viewerDragging = false;
+                return;
+            }
+
+            previousPinchDistance = 0f;
+
+            if (firstDown)
+            {
+                Vector2 position = touches[0].position.ReadValue();
+                bool began = touches[0].press.wasPressedThisFrame;
+                bool ended = touches[0].press.wasReleasedThisFrame;
+                HandleSingleTouch(position, began, firstDown && !began, ended);
+                return;
+            }
+        }
+
+        if (Mouse.current != null)
+        {
+            Vector2 position = Mouse.current.position.ReadValue();
+            float scroll = Mouse.current.scroll.ReadValue().y;
+
+            if (Mathf.Abs(scroll) > 0.01f)
+                SetViewerZoom(viewerZoomTarget + scroll * mouseZoomSpeed);
+
+            HandleMouseViewerInput(
+                position,
+                Mouse.current.leftButton.wasPressedThisFrame,
+                Mouse.current.leftButton.isPressed,
+                Mouse.current.leftButton.wasReleasedThisFrame
+            );
+            return;
+        }
+#endif
+
+#if ENABLE_LEGACY_INPUT_MANAGER
+        if (Input.touchCount >= 2)
+        {
+            Vector2 a = Input.GetTouch(0).position;
+            Vector2 b = Input.GetTouch(1).position;
+            float distance = Vector2.Distance(a, b);
+            Vector2 center = (a + b) * 0.5f;
+
+            if (IsInsideViewerImage(center) && previousPinchDistance > 0f)
+                SetViewerZoom(viewerZoomTarget + (distance - previousPinchDistance) * pinchZoomSpeed);
+
+            previousPinchDistance = distance;
+            viewerDragging = false;
+            return;
+        }
+
+        previousPinchDistance = 0f;
+
+        if (Input.touchCount == 1)
+        {
+            UnityEngine.Touch touch = Input.GetTouch(0);
+            HandleSingleTouch(
+                touch.position,
+                touch.phase == UnityEngine.TouchPhase.Began,
+                touch.phase == UnityEngine.TouchPhase.Moved,
+                touch.phase == UnityEngine.TouchPhase.Ended || touch.phase == UnityEngine.TouchPhase.Canceled
+            );
+            return;
+        }
+
+        float legacyScroll = Input.GetAxis("Mouse ScrollWheel");
+        if (Mathf.Abs(legacyScroll) > 0.001f)
+            SetViewerZoom(viewerZoomTarget + legacyScroll * 2f);
+
+        HandleMouseViewerInput(
+            Input.mousePosition,
+            Input.GetMouseButtonDown(0),
+            Input.GetMouseButton(0),
+            Input.GetMouseButtonUp(0)
+        );
+#endif
+    }
+
+    private void HandleMouseViewerInput(Vector2 position, bool pressed, bool held, bool released)
+    {
+        if (pressed)
+        {
+            if (IsInsideViewerImage(position))
+            {
+                viewerDragging = true;
+                lastViewerPointer = position;
+            }
+            else if (!IsViewerControlAt(position))
+            {
+                ClosePhotoViewer();
+            }
+        }
+
+        if (held && viewerDragging)
+        {
+            PanViewer(position - lastViewerPointer);
+            lastViewerPointer = position;
+        }
+
+        if (released)
+            viewerDragging = false;
+    }
+
+    private void HandleSingleTouch(Vector2 position, bool began, bool moved, bool ended)
+    {
+        if (began)
+        {
+            if (IsInsideViewerImage(position))
+            {
+                viewerDragging = true;
+                lastViewerPointer = position;
+            }
+            else if (!IsViewerControlAt(position))
+            {
+                ClosePhotoViewer();
+            }
+        }
+
+        if (moved && viewerDragging)
+        {
+            PanViewer(position - lastViewerPointer);
+            lastViewerPointer = position;
+        }
+
+        if (ended)
+            viewerDragging = false;
+    }
+
+    private bool IsInsideViewerImage(Vector2 screenPosition)
+    {
+        return viewerImageViewport != null &&
+            RectTransformUtility.RectangleContainsScreenPoint(
+                viewerImageViewport, screenPosition, UICamera);
+    }
+
+    private bool IsViewerControlAt(Vector2 position)
+    {
+        return IsInsideButton(viewerPreviousButton, position) ||
+               IsInsideButton(viewerNextButton, position) ||
+               IsInsideButton(viewerCloseButton, position) ||
+               IsInsideButton(viewerZoomInButton, position) ||
+               IsInsideButton(viewerZoomOutButton, position) ||
+               IsInsideButton(viewerResetZoomButton, position);
+    }
+
+    private bool IsInsideButton(Button button, Vector2 position)
+    {
+        if (button == null || !button.gameObject.activeInHierarchy)
+            return false;
+
+        return RectTransformUtility.RectangleContainsScreenPoint(
+            button.GetComponent<RectTransform>(), position, UICamera);
+    }
+
+    // =====================================================
+    // VIEWER ANIMATION / CLOSE
+    // =====================================================
+
+    private IEnumerator AnimateViewer(bool opening)
+    {
+        if (viewerCanvasGroup == null || enlargedPhotoImage == null)
+            yield break;
+
+        float startAlpha = viewerCanvasGroup.alpha;
+        float endAlpha = opening ? 1f : 0f;
+        Vector3 startScale = enlargedPhotoImage.rectTransform.localScale;
+        Vector3 endScale = opening ? Vector3.one : Vector3.one * 0.9f;
+
+        if (!opening)
+            viewerCanvasGroup.interactable = false;
+
+        float timer = 0f;
+        while (timer < viewerAnimationDuration)
+        {
+            timer += Time.unscaledDeltaTime;
+            float t = Mathf.Clamp01(timer / viewerAnimationDuration);
+            float eased = 1f - Mathf.Pow(1f - t, 3f);
+
+            viewerCanvasGroup.alpha = Mathf.Lerp(startAlpha, endAlpha, eased);
+            enlargedPhotoImage.rectTransform.localScale = Vector3.Lerp(startScale, endScale, eased);
+            yield return null;
+        }
+
+        viewerCanvasGroup.alpha = endAlpha;
+        enlargedPhotoImage.rectTransform.localScale = endScale;
+
+        if (!opening)
+        {
+            viewerCanvasGroup.blocksRaycasts = false;
+            viewerRoot.SetActive(false);
+        }
+
+        viewerAnimation = null;
+    }
+
+    public void ClosePhotoViewer()
+    {
+        if (viewerRoot == null || !viewerRoot.activeSelf)
+            return;
+
+        if (viewerAnimation != null)
+            StopCoroutine(viewerAnimation);
+
+        viewerAnimation = StartCoroutine(AnimateViewer(false));
+    }
+
+    // =====================================================
+    // CLOSE INFORMATION PANEL
+    // =====================================================
+
+    public void Hide()
+    {
+        selectedMarker = null;
+        currentPhotoIndex = 0;
+
+        if (narrationController != null)
+            narrationController.StopNarration();
+
+        if (descriptionLayoutRoutine != null)
+        {
+            StopCoroutine(descriptionLayoutRoutine);
+            descriptionLayoutRoutine = null;
+        }
+
+        ClosePhotoViewer();
+        StartPanelAnimation(false);
+    }
+}
